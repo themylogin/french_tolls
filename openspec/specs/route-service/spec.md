@@ -89,7 +89,7 @@ The entry point SHALL keep its present signature: it takes an origin and a desti
 
 Each route SHALL additionally carry:
 
-- `waypoints` — the intermediate waypoints in the link, as `[longitude, latitude]` pairs;
+- `waypoints` — the intermediate waypoints the route needed in the link, as `[longitude, latitude]` pairs. The points that only split a long leg are in `google_url` and not here, so a consumer that corrects the link against Google keeps the slots they take;
 - `waypoints_needed` — how many the optimal route needed, which may exceed the number carried;
 - `complete` — false when the link does not reproduce the optimal route in full;
 - `unpriced` — how many of the route's passages could not be priced.
@@ -544,7 +544,7 @@ A route query MAY return a third route under the key `super_optimal`, beside `fa
 - `saving` — euros, `optimal.cost` minus `super_optimal.cost`;
 - `drive_waypoints` — the waypoints that drive the route with every stop kept, as `[longitude, latitude]` pairs in driven order. They are a waypoint at each stop, and as many of the optimal route's waypoints that lie on the route as fit beside the stops in one directions link. It SHALL be null where the stops alone do not fit.
 
-`drive_waypoints` SHALL NOT change `google_url`. The page offers `google_url` without a check against Google, so it keeps every waypoint or is withheld. The bot checks the route against Google and corrects it, so it can drop a waypoint of the optimal route to keep a stop.
+`drive_waypoints` SHALL NOT change `google_url`. The page offers `google_url` without a check against Google, so it keeps every waypoint the route needed or is withheld. The bot checks the route against Google and corrects it, so it can drop a waypoint of the optimal route to keep a stop. `drive_waypoints` SHALL NOT carry the points that only split a long leg, so that the bot keeps the free slots for its corrections.
 
 Its absence SHALL NOT be an error and SHALL NOT be explained. A route with nothing to save is the ordinary case.
 
@@ -575,7 +575,7 @@ Its absence SHALL NOT be an error and SHALL NOT be explained. A route with nothi
 
 #### Scenario: The drive waypoints and the link agree where everything fits
 
-- **WHEN** a split route with 1 stop is returned, and the optimal route needed 4 waypoints that all lie on the split route
+- **WHEN** a split route with 1 stop is returned, and the optimal route needed 4 waypoints that all lie on the split route and has no split points
 - **THEN** `drive_waypoints` holds the 5 waypoints that `google_url` carries, in the same order
 
 #### Scenario: Stops that do not fit
@@ -628,7 +628,7 @@ It SHALL be applied per closed section of the optimal route, so a journey crossi
 
 ### Requirement: A split route's directions link carries its stops, or is withheld
 
-`super_optimal` SHALL carry a `google_url` that drives the split journey, built from the optimal route's own waypoints together with a waypoint at each stop, in driven order. Where those do not fit the waypoint allowance a Maps URL takes, `google_url` SHALL be null.
+`super_optimal` SHALL carry a `google_url` that drives the split journey, built from the optimal route's own waypoints together with a waypoint at each stop, in driven order. Where those do not fit the waypoint allowance a Maps URL takes, `google_url` SHALL be null. The points that split the optimal route's long legs and lie on the split route SHALL take the slots left, each to the one furthest along the route from the points already placed; they SHALL NOT make the link null.
 
 Both sets are needed and neither is optional. The optimal route's waypoints are what make a fastest-path router follow the same road; a waypoint at each stop is what makes it leave the motorway and rejoin, which no shortest path does on its own. A link carrying only the first would drive the road without the manoeuvre — the ordinary route, at the ordinary price, presented as the cheap one.
 
@@ -643,6 +643,11 @@ Null is the honest answer when they do not fit. A consumer SHALL treat it as "no
 
 - **WHEN** the optimal route's waypoints plus the stops exceed what a Maps URL takes
 - **THEN** `google_url` is null and no other key of the route changes
+
+#### Scenario: Split points fill the slots left
+
+- **WHEN** the optimal route needed four waypoints and has six split points, and the split route has one stop
+- **THEN** its `google_url` carries nine waypoints: the four, the stop, and four of the split points
 
 ### Requirement: The advice file is one of the artefacts the service requires
 

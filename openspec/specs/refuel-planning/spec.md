@@ -174,7 +174,7 @@ When `chosen` is not empty and the fuel lasts to the destination, the answer SHA
 
 ### Requirement: The link of a finished plan keeps every chosen station
 
-The link SHALL go through each chosen station and each split stop. It SHALL also go through the waypoints of the route's own Google Maps link that lie on the planned route. All waypoints SHALL be in route order, at most 9. When they are more than 9, the service SHALL drop route waypoints, each time the one nearest along the route to another waypoint, until 9 remain. When the chosen stations and the split stops alone are more than 9, `google_url` SHALL be null.
+The link SHALL go through each chosen station and each split stop. It SHALL also go through the waypoints of the route's own Google Maps link that lie on the planned route. All waypoints SHALL be in route order, at most 9. When they are more than 9, the service SHALL drop route waypoints, each time the one nearest along the route to another waypoint, until 9 remain. When the chosen stations and the split stops alone are more than 9, `google_url` SHALL be null. The points that split the route's long legs SHALL NOT count among the route waypoints here: they take only the slots left, each to the one furthest along the route from the waypoints already placed.
 
 #### Scenario: The waypoints fit
 

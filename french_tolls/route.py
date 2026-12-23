@@ -77,8 +77,11 @@ def _for_delivery(answer, from_, to):
 
 def _describe(route: osrm.Route, plan, journey, booths=()) -> dict:
     """One route, in the shape every consumer already reads."""
+    linked = []
+    if plan:
+        linked = sorted(zip(plan.indices + plan.fill_indices, plan.locations + plan.fill_locations))
     points = [_as_latlon(route.coordinates[0])]
-    points += [_as_latlon(c) for c in (plan.locations if plan else ())]
+    points += [_as_latlon(c) for _index, c in linked]
     points.append(_as_latlon(route.coordinates[-1]))
 
     return {
@@ -91,7 +94,8 @@ def _describe(route: osrm.Route, plan, journey, booths=()) -> dict:
         # The unrefined Google Maps link.
         "google_url": google_maps_link(points),
         # How faithful the link is, and what could not be priced. Read by the
-        # evaluation.
+        # evaluation. The waypoints the route needed, without those that only
+        # split a long leg.
         "waypoints": [list(c) for c in (plan.locations if plan else ())],
         "waypoints_needed": plan.needed if plan else 0,
         "complete": plan.complete if plan else True,
@@ -150,18 +154,44 @@ def _plan_split(optimal):
     return stops, round(saved, 2), extra
 
 
-def _split_google_url(route, optimal, plan, stops):
-    """A Maps link that drives the split journey, or None if it will not fit."""
-    placed = []
+def _crossed(route, optimal, indices, locations):
+    """`(index on route, location)` of each position of `optimal` that `route` crosses.
 
-    for index, location in zip(plan.indices if plan else (),
-                               plan.locations if plan else ()):
-        # The waypoint is a position on the *optimal* route; the split route is
-        # a different sequence, so it is found again by the node it stands on.
-        node_id = optimal.node_ids[index]
-        at = route.index_of(node_id)
+    The route is a different sequence, so a position is found again by its node.
+    """
+    placed = []
+    for index, location in zip(indices, locations):
+        at = route.index_of(optimal.node_ids[index])
         if at is not None:
             placed.append((at, location))
+    return placed
+
+
+def _with_fill(route, placed, fill):
+    """`placed`, and as many of `fill` as the free slots take, in `route` order.
+
+    Each slot goes to the point of `fill` furthest along the route from every
+    point already placed and from the endpoints.
+    """
+    along = [0.0, *itertools.accumulate(route.segment_distance)]
+    placed, fill = list(placed), list(fill)
+    while fill and len(placed) < MAX_WAYPOINTS:
+        ends = [0, len(route) - 1, *(at for at, _location in placed)]
+
+        def gap(position):
+            return min(abs(along[fill[position][0]] - along[end]) for end in ends)
+
+        placed.append(fill.pop(max(range(len(fill)), key=gap)))
+    return sorted(placed, key=lambda point: point[0])
+
+
+def _split_google_url(route, optimal, plan, stops):
+    """A Maps link that drives the split journey, or None if it will not fit.
+
+    The plan's waypoints and the stops must all fit; points that only split a
+    long leg take what slots are left.
+    """
+    placed = _crossed(route, optimal, plan.indices, plan.locations) if plan else []
 
     for _entrance, _exit, candidate in stops:
         for stop in candidate.stops:
@@ -174,7 +204,8 @@ def _split_google_url(route, optimal, plan, stops):
     if len(placed) > MAX_WAYPOINTS:
         return None
 
-    placed.sort(key=lambda p: p[0])
+    fill = _crossed(route, optimal, plan.fill_indices, plan.fill_locations) if plan else []
+    placed = _with_fill(route, placed, fill)
     points = [_as_latlon(route.coordinates[0])]
     points += [_as_latlon(location) for _at, location in placed]
     points.append(_as_latlon(route.coordinates[-1]))
@@ -473,13 +504,15 @@ async def link_through(routers, planned, route, kept) -> str | None:
 
     `kept` are the vias of the route, each with a `location` and the node `index`
     where the route meets it. The waypoints of the optimal route's own link fill
-    the free places, as `_fit_waypoints` chooses them.
+    the free places, as `_fit_waypoints` chooses them, and then the points that
+    split its long legs.
     """
     if len(kept) > MAX_WAYPOINTS:
         return None
 
     plan = await plan_waypoints(routers, planned.optimal, planned.start, planned.end, max_waypoints=MAX_WAYPOINTS)
     placed = _fit_waypoints(route, planned.optimal, plan, [(via.index, via.location) for via in kept])
+    placed = _with_fill(route, placed, _crossed(route, planned.optimal, plan.fill_indices, plan.fill_locations))
     points = [_as_latlon(route.coordinates[0])]
     points += [_as_latlon(location) for _at, location in placed]
     points.append(_as_latlon(route.coordinates[-1]))
@@ -497,11 +530,7 @@ def _fit_waypoints(route, optimal, plan, fixed):
     if len(fixed) > MAX_WAYPOINTS:
         return None
 
-    optional = []
-    for index, location in zip(plan.indices, plan.locations):
-        at = route.index_of(optimal.node_ids[index])
-        if at is not None:
-            optional.append((at, location))
+    optional = _crossed(route, optimal, plan.indices, plan.locations)
     fixed = list(fixed)
 
     along = [0.0, *itertools.accumulate(route.segment_distance)]

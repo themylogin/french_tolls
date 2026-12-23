@@ -2,7 +2,9 @@
 """Reducing the optimal route to the waypoints a fastest-path router (e.g.
 Google Maps) needs.
 """
+import bisect
 from dataclasses import dataclass, field
+import itertools
 import logging
 
 from .osrm import BudgetExhausted, NoRoute, Route, Routers, Snap
@@ -25,6 +27,12 @@ NEARBY_SEGMENTS = 10
 # furthest that snaps onto the route.
 FALLBACK_CANDIDATES = 16
 
+# A leg longer than this is split while the link has waypoint slots left.
+DENSE_LEG_M = 20_000.0
+
+# How many positions around a leg's middle are tried as the point that splits it.
+SPLIT_TRIES = 4
+
 
 @dataclass(frozen=True)
 class Divergence:
@@ -46,6 +54,10 @@ class WaypointPlan:
     # How many the optimal route actually needed. May exceed len(locations) when
     # the cap or the budget cut the search short.
     needed: int = 0
+    # Positions that only split a long leg, in driven order. A link carries them
+    # in the slots the waypoints above leave free.
+    fill_indices: list[int] = field(default_factory=list)
+    fill_locations: list[tuple[float, float]] = field(default_factory=list)
     # False when the link does not reproduce the optimal route in full.
     complete: bool = True
     divergences: list[Divergence] = field(default_factory=list)
@@ -150,6 +162,8 @@ async def plan_waypoints(routers: Routers, optimal: Route, origin: Snap,
     the growth stops early; that costs one extra waypoint and never costs
     correctness, because every emitted waypoint is one whose own leg came back
     equal.
+
+    The slots the search leaves free then go to splitting long legs.
     """
     plan = WaypointPlan()
     last = len(optimal) - 1
@@ -247,7 +261,67 @@ async def plan_waypoints(routers: Routers, optimal: Route, origin: Snap,
         plan.complete = False
         plan.truncated_by = plan.truncated_by or "budget"
 
+    if plan.truncated_by != "cap":
+        try:
+            await _split_long_legs(snap_for_leg, nearby, optimal, plan, max_waypoints, on_route)
+        except BudgetExhausted:
+            # Every split already made stands on its own.
+            pass
+
     return plan
+
+
+async def _split_long_legs(snap_for_leg, nearby: dict[int, tuple[Snap, ...]], optimal: Route,
+                           plan: WaypointPlan, max_waypoints: int, on_route: set[int]):
+    """Spend the free slots on splitting the longest legs, into `plan.fill_*`.
+
+    The fast graph is only a model of Google, and the shorter a leg, the less
+    room Google has to prefer another road. A point inside a verified leg needs
+    no leg request: any part of a fastest path is a fastest path.
+    """
+    along = [0.0, *itertools.accumulate(optimal.segment_distance)]
+    last = len(optimal) - 1
+    unsplittable = set()
+
+    while len(plan.indices) + len(plan.fill_indices) < max_waypoints:
+        ends = [0, *sorted(plan.indices + plan.fill_indices), last]
+        legs = [(along[b] - along[a], a, b) for a, b in zip(ends, ends[1:])
+                if along[b] - along[a] > DENSE_LEG_M and (a, b) not in unsplittable]
+        if not legs:
+            return
+
+        _length, a, b = max(legs)
+        index = await _emittable_near_middle(snap_for_leg, nearby, a, b, along, on_route)
+        if index is None:
+            unsplittable.add((a, b))
+            continue
+
+        at = bisect.bisect(plan.fill_indices, index)
+        plan.fill_indices.insert(at, index)
+        plan.fill_locations.insert(at, optimal.coordinates[index])
+
+
+async def _emittable_near_middle(snap_for_leg, nearby: dict[int, tuple[Snap, ...]], a: int, b: int,
+                                 along: list[float], on_route: set[int]) -> int | None:
+    """The position strictly between `a` and `b`, nearest the leg's middle, usable as a waypoint.
+
+    The first of `SPLIT_TRIES` that is clear, or else the nearest that snaps onto the route.
+    """
+    half = (along[a] + along[b]) / 2
+    candidates = sorted(range(a + 1, b), key=lambda i: (abs(along[i] - half), i))
+    best = None
+    for candidate in candidates[:SPLIT_TRIES]:
+        if await snap_for_leg(candidate) is None:
+            continue
+        clearance = _clearance(nearby.get(candidate, ()), on_route)
+        if clearance is None:
+            continue
+        if clearance >= CLEARANCE_M:
+            return candidate
+        if best is None:
+            best = candidate
+
+    return best
 
 
 async def _emittable_at_or_before(snap_for_leg, nearby: dict[int, tuple[Snap, ...]], index: int,

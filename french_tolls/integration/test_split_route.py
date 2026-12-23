@@ -39,8 +39,9 @@ def built_route(node_ids):
     )
 
 
-def plan_of(optimal, indices):
-    return WaypointPlan(indices=list(indices), locations=[optimal.coordinates[i] for i in indices])
+def plan_of(optimal, indices, fill=()):
+    return WaypointPlan(indices=list(indices), locations=[optimal.coordinates[i] for i in indices],
+                        fill_indices=list(fill), fill_locations=[optimal.coordinates[i] for i in fill])
 
 
 def split_route(optimal, stops_after):
@@ -103,6 +104,32 @@ def test_the_drive_waypoints_are_the_link_where_everything_fits(monkeypatch):
 
     assert len(answer["drive_waypoints"]) == 5
     assert [latlon(w) for w in answer["drive_waypoints"]] == link_waypoints(answer["google_url"])
+
+
+def test_the_split_link_gives_the_free_slots_to_the_points_that_split_long_legs(monkeypatch):
+    optimal = built_route(range(1, 31))
+    plan = plan_of(optimal, [4, 9, 16, 24], fill=[2, 6, 13, 19, 21, 27])
+    stop = (BOOTH_IDS[0], BOOTH_IDS[1])
+
+    _split, answer = super_optimal(monkeypatch, optimal, plan, {12: stop})
+
+    sent = link_waypoints(answer["google_url"])
+    assert len(sent) == 9
+    assert latlon(position(stop[0])) in sent
+    assert all(latlon(optimal.coordinates[i]) in sent for i in plan.indices)
+    # The bot is handed the needed waypoints and the stop, and keeps its slots for corrections.
+    assert len(answer["drive_waypoints"]) == 5
+    assert answer["waypoints"] == [list(optimal.coordinates[i]) for i in plan.indices]
+
+
+def test_the_optimal_link_carries_the_split_points_and_the_answer_only_the_needed_ones():
+    optimal = built_route(range(1, 31))
+    plan = plan_of(optimal, [9, 20], fill=[4, 15, 25])
+
+    answer = route._describe(optimal, plan, account(route.BOOTHS, optimal.node_ids))
+
+    assert link_waypoints(answer["google_url"]) == [latlon(optimal.coordinates[i]) for i in (4, 9, 15, 20, 25)]
+    assert answer["waypoints"] == [list(optimal.coordinates[i]) for i in (9, 20)]
 
 
 def test_stops_that_do_not_fit_give_no_drive_waypoints(monkeypatch):

@@ -12,7 +12,7 @@ reads as "the fast graph disagrees over the whole route, and nowhere else".
 import asyncio
 
 from ..osrm import Snap
-from ..waypoints import FALLBACK_CANDIDATES, NEARBY_SEGMENTS, _clearance, plan_waypoints
+from ..waypoints import DENSE_LEG_M, FALLBACK_CANDIDATES, NEARBY_SEGMENTS, _clearance, plan_waypoints
 from .graph import FakeRouters, Graph, leg_rejoining, leg_with_extra_node
 
 # Node ids well away from the position indices, so a node id and a position are
@@ -544,4 +544,109 @@ def test_unsnappable_positions_alone_do_not_spoil_a_route_that_needs_nothing():
     plan, _routers = search(graph)
 
     assert plan.locations == []
+    assert plan.complete is True
+
+
+# --------------------------------------------------------------------------
+# Free slots split long legs
+# --------------------------------------------------------------------------
+
+KM = 1000.0
+
+
+def legs_m(graph, plan):
+    """The length of every leg of the link, origin and destination included."""
+    ends = [0, *sorted(plan.indices + plan.fill_indices), graph.last]
+    return [(b - a) * graph.segment_m for a, b in zip(ends, ends[1:])]
+
+
+def test_a_long_leg_is_split_where_slots_are_free():
+    graph = Graph(node_ids=NODES, segment_m=5 * KM)
+
+    plan, routers = search(graph)
+
+    assert plan.fill_indices
+    assert plan.fill_indices == sorted(plan.fill_indices)
+    assert plan.fill_locations == [graph.coordinate(i) for i in plan.fill_indices]
+    assert max(legs_m(graph, plan)) <= DENSE_LEG_M
+    # The split points lie inside a verified leg, so they cost no leg of their own.
+    assert routers.legs_asked == [(0, graph.last)]
+    # They were not needed, and the plan stays as faithful as it was.
+    assert plan.indices == []
+    assert plan.needed == 0
+    assert plan.complete is True
+    assert plan.truncated_by is None
+
+
+def test_the_longest_leg_is_split_first_near_its_middle():
+    graph = Graph(node_ids=NODES, segment_m=10 * KM)
+
+    plan, _routers = search(graph, max_waypoints=1)
+
+    assert plan.fill_indices == [9]
+
+
+def test_a_short_route_gets_no_extra_waypoint():
+    graph = Graph(node_ids=NODES, segment_m=1 * KM)
+
+    plan, routers = search(graph)
+
+    assert plan.fill_locations == []
+    assert routers.snaps_asked == []
+
+
+def test_splitting_respects_the_cap_and_keeps_the_needed_waypoints_apart():
+    graph = _graph_needing_several_waypoints()
+    needed, _ = search(graph)
+    graph.segment_m = 100 * KM
+
+    plan, _routers = search(graph)
+
+    assert plan.indices == needed.indices
+    assert len(plan.indices) + len(plan.fill_indices) == 9
+    assert not set(plan.indices) & set(plan.fill_indices)
+    assert plan.needed == len(plan.indices)
+    assert plan.complete is True
+    assert plan.truncated_by is None
+
+
+def test_a_plan_cut_by_the_cap_is_not_split():
+    graph = _graph_needing_several_waypoints()
+    short, _ = search(graph, max_waypoints=2)
+
+    graph.segment_m = 100 * KM
+    long, _ = search(graph, max_waypoints=2)
+
+    assert long.indices == short.indices
+    assert long.fill_indices == []
+    assert long.truncated_by == "cap"
+
+
+def test_a_middle_beside_another_road_falls_back_to_a_neighbour():
+    graph = Graph(node_ids=NODES, segment_m=10 * KM, off_route={9})
+
+    plan, _routers = search(graph, max_waypoints=1)
+
+    assert plan.fill_indices == [10]
+
+
+def test_a_leg_with_no_emittable_position_is_left_alone():
+    graph = Graph(node_ids=NODES, segment_m=10 * KM, off_route=set(range(1, 19)))
+
+    plan, _routers = search(graph)
+
+    assert plan.fill_locations == []
+    assert plan.complete is True
+
+
+def test_the_budget_during_splitting_keeps_the_splits_made():
+    graph = Graph(node_ids=NODES, segment_m=10 * KM)
+
+    # One leg request for the search, then two snaps.
+    plan, routers = search(graph, budget=3)
+
+    assert routers.requests == 3
+    assert len(plan.fill_indices) == 2
+    assert plan.fill_indices == sorted(plan.fill_indices)
+    assert plan.fill_locations == [graph.coordinate(i) for i in plan.fill_indices]
     assert plan.complete is True
