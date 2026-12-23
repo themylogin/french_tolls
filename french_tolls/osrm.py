@@ -79,7 +79,8 @@ class Snap:
     # starting in the same place. It works because the graphs are the same; only
     # the weights differ.
     hint: str
-    # The two nodes of the segment the coordinate landed on.
+    # The two nodes of the segment the coordinate landed on. The router gives 0
+    # for an end it does not resolve, which it does on one-way segments.
     nodes: tuple[int, ...]
     distance_m: float
 
@@ -204,12 +205,18 @@ class Routers:
         if w["distance"] > reach_m:
             raise TooFarFromNetwork(location, w["distance"])
 
-        return Snap(
-            location=tuple(w["location"]),
-            hint=w["hint"],
-            nodes=tuple(w.get("nodes") or ()),
-            distance_m=w["distance"],
+        return _read_snap(w)
+
+    async def nearby(self, location, number: int) -> tuple[Snap, ...]:
+        """The `number` road segments nearest a coordinate, nearest first.
+
+        The first is the one `snap` answers with: the router finds them in order
+        of distance and stops after `number`. Empty where the graph holds none.
+        """
+        body = await self._get(
+            config.osrm_toll_url, f"/nearest/v1/driving/{location[0]},{location[1]}", {"number": number}
         )
+        return tuple(_read_snap(w) for w in body.get("waypoints") or ())
 
     async def distance_to_road_network(self, location) -> float:
         """How far a coordinate is from the nearest road, in metres."""
@@ -281,6 +288,15 @@ class Routers:
     async def optimal(self, start: Snap, end: Snap) -> Route:
         """The cheapest route in money and time: the toll-weighted graph."""
         return await self.route(config.osrm_optimal_url, start, end)
+
+
+def _read_snap(w: dict) -> Snap:
+    return Snap(
+        location=tuple(w["location"]),
+        hint=w["hint"],
+        nodes=tuple(w.get("nodes") or ()),
+        distance_m=w["distance"],
+    )
 
 
 def _read_route(body: dict) -> Route:

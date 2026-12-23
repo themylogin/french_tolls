@@ -15,7 +15,7 @@ A graph is three things:
   positions. Every leg not named answers with the optimal slice, so a test
   writes down only what is supposed to be different;
 - the positions whose bare coordinate snaps onto something the optimal route
-  does not drive.
+  does not drive, or lies near something it does not drive.
 """
 from dataclasses import dataclass, field
 
@@ -45,6 +45,11 @@ class Graph:
     # does not drive -- the opposite carriageway, a service road, a slip road.
     # A position listed here must never be emitted as a waypoint.
     off_route: set[int] = field(default_factory=set)
+
+    # Position -> how far from its coordinate a road the optimal route does not
+    # drive passes. The coordinate still snaps onto the route; the road is the
+    # next segment `/nearest` lists. 0 is a junction.
+    beside: dict[int, float] = field(default_factory=dict)
 
     # Positions the router cannot snap at all.
     unsnappable: set[int] = field(default_factory=set)
@@ -157,6 +162,9 @@ class FakeRouters:
         self.requests += 1
 
     async def snap(self, location, *, reach_m=None):
+        return (await self.nearby(location, 1))[0]
+
+    async def nearby(self, location, number):
         self._charge()
         position = self.graph.position_of(location)
         self.snaps_asked.append(position)
@@ -173,12 +181,20 @@ class FakeRouters:
             neighbour = position + 1 if position < self.graph.last else position - 1
             nodes = (self.graph.node_ids[position], self.graph.node_ids[neighbour])
 
-        return Snap(
+        around = [Snap(
             location=self.graph.coordinate(position),
             hint=f"hint-{position}",
             nodes=nodes,
             distance_m=0.0,
-        )
+        )]
+        if position in self.graph.beside:
+            around.append(Snap(
+                location=self.graph.coordinate(position),
+                hint=f"beside-{position}",
+                nodes=(-1000 - position, -1001 - position),
+                distance_m=self.graph.beside[position],
+            ))
+        return tuple(around[:number])
 
     async def fast(self, start, end):
         self._charge()

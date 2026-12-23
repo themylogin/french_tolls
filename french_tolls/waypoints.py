@@ -14,6 +14,17 @@ __all__ = ["Divergence", "WaypointPlan", "plan_waypoints"]
 # The most intermediate waypoints a Google Maps directions URL carries.
 MAX_WAYPOINTS = 9
 
+# How far from a waypoint every road must belong to the optimal route. Google
+# snaps a bare coordinate to its own geometry, a few metres off ours.
+CLEARANCE_M = 30.0
+
+# How many segments one `/nearest` request returns.
+NEARBY_SEGMENTS = 10
+
+# How many positions the fall-back examines for a clear one before it keeps the
+# furthest that snaps onto the route.
+FALLBACK_CANDIDATES = 16
+
 
 @dataclass(frozen=True)
 class Divergence:
@@ -71,36 +82,53 @@ def _snap_at(optimal: Route, index: int, snaps: dict[int, Snap],
     return snaps.get(index)
 
 
-async def _snap_position(routers: Routers, optimal: Route, index: int,
-                         snaps: dict[int, Snap], origin: Snap, destination: Snap) -> Snap | None:
-    """Snap a position's coordinate with no hint, caching the result."""
+async def _snap_position(routers: Routers, optimal: Route, index: int, snaps: dict[int, Snap],
+                         nearby: dict[int, tuple[Snap, ...]], origin: Snap,
+                         destination: Snap) -> Snap | None:
+    """Snap a position's coordinate with no hint, caching the result.
+
+    The segments around it come in the same request, so judging the position as
+    a waypoint later costs nothing.
+    """
     cached = _snap_at(optimal, index, snaps, origin, destination)
     if cached is not None:
         return cached
 
     try:
-        snap = await routers.snap(optimal.coordinates[index], reach_m=float("inf"))
+        around = await routers.nearby(optimal.coordinates[index], NEARBY_SEGMENTS)
     except NoRoute:
         return None
+    if not around:
+        return None
 
-    snaps[index] = snap
-    return snap
+    nearby[index] = around
+    snaps[index] = around[0]
+    return around[0]
 
 
-def _is_emittable(snap: Snap, on_route: set[int]) -> bool:
-    """May this snap be handed to a router as a waypoint?
+def _on_route(snap: Snap, on_route: set[int]) -> bool:
+    """Does the segment belong to the optimal route?
 
-    A waypoint is given to a router that has only the coordinate. Where the
-    optimal route runs beside another road within the snapping distance -- the
-    opposite carriageway, a parallel service road, a slip road -- a bare
-    coordinate can land on the wrong one, and the router then drives somewhere
-    else entirely. Pinning the leg with a hint hides that, because the hint names
-    the carriageway the coordinate alone does not.
-
-    `nodes` are the two ends of the segment the coordinate landed on. Both being
-    on the route is what says the coordinate did not cross to a neighbour.
+    An end the router gives as 0 is unknown and the other end decides. Counting
+    it as off the route would reject the route's own one-way segments.
     """
-    return bool(snap.nodes) and all(n in on_route for n in snap.nodes)
+    known = [n for n in snap.nodes if n]
+    return bool(known) and all(n in on_route for n in known)
+
+
+def _clearance(around: tuple[Snap, ...], on_route: set[int]) -> float | None:
+    """How far the nearest road off the optimal route is, or None where it is nearest.
+
+    A router handed the bare coordinate may land on that road -- the opposite
+    carriageway, a service road, a slip road -- and drive somewhere else. A
+    junction with another road is at 0.
+    """
+    if not around or not _on_route(around[0], on_route):
+        return None
+    for snap in around:
+        if not _on_route(snap, on_route):
+            return snap.distance_m
+    return around[-1].distance_m if len(around) == NEARBY_SEGMENTS else float("inf")
 
 
 async def plan_waypoints(routers: Routers, optimal: Route, origin: Snap,
@@ -130,11 +158,12 @@ async def plan_waypoints(routers: Routers, optimal: Route, origin: Snap,
 
     on_route = set(optimal.node_ids)
     snaps: dict[int, Snap] = {}
+    nearby: dict[int, tuple[Snap, ...]] = {}
     anchor = 0
     anchor_snap = origin
 
     async def snap_for_leg(index):
-        return await _snap_position(routers, optimal, index, snaps, origin, destination)
+        return await _snap_position(routers, optimal, index, snaps, nearby, origin, destination)
 
     async def reaches(index):
         """Does the leg from the anchor to `index` reproduce the optimal route?"""
@@ -171,11 +200,9 @@ async def plan_waypoints(routers: Routers, optimal: Route, origin: Snap,
                 break
 
             # The leg is verified. Now the position has to be one a router can
-            # be handed: it must snap back onto the optimal route from the bare
-            # coordinate. Where it does not, fall back towards the anchor.
-            emit = await _emittable_at_or_before(
-                routers, optimal, index, anchor, snaps, origin, destination, on_route
-            )
+            # be handed: no other road near the bare coordinate. Where one is,
+            # fall back towards the anchor.
+            emit = await _emittable_at_or_before(snap_for_leg, nearby, index, anchor, on_route)
 
             if emit is None:
                 # No position between the anchor and the furthest reach can be
@@ -194,9 +221,12 @@ async def plan_waypoints(routers: Routers, optimal: Route, origin: Snap,
                 if not await _reproduces(
                     routers, optimal, anchor, emit_index, anchor_snap, emit_snap
                 ):
-                    plan.complete = False
-                    anchor, anchor_snap = index, snap
-                    continue
+                    if _clearance(nearby.get(index, ()), on_route) is None:
+                        plan.complete = False
+                        anchor, anchor_snap = index, snap
+                        continue
+                    # The verified position, though not clear, still snaps onto the route.
+                    emit_index, emit_snap = index, snap
 
             anchor, anchor_snap = emit_index, emit_snap
 
@@ -220,16 +250,32 @@ async def plan_waypoints(routers: Routers, optimal: Route, origin: Snap,
     return plan
 
 
-async def _emittable_at_or_before(routers: Routers, optimal: Route, index: int, anchor: int,
-                                  snaps: dict[int, Snap], origin: Snap, destination: Snap,
-                                  on_route: set[int]):
-    """The furthest position at or before `index`, above `anchor`, usable as a waypoint."""
-    for candidate in range(index, anchor, -1):
-        snap = await _snap_position(routers, optimal, candidate, snaps, origin, destination)
-        if snap is not None and _is_emittable(snap, on_route):
-            return candidate, snap
+async def _emittable_at_or_before(snap_for_leg, nearby: dict[int, tuple[Snap, ...]], index: int,
+                                  anchor: int, on_route: set[int]):
+    """The furthest position at or before `index`, above `anchor`, usable as a waypoint.
 
-    return None
+    The first clear one within `FALLBACK_CANDIDATES` positions, or else the
+    furthest that snaps onto the route: a slightly clearer position further back
+    costs reach and buys little. Where none seen yet snaps onto the route, the
+    walk goes on to the first that does.
+    """
+    first = None
+    for examined, candidate in enumerate(range(index, anchor, -1)):
+        if examined >= FALLBACK_CANDIDATES and first is not None:
+            break
+
+        snap = await snap_for_leg(candidate)
+        if snap is None:
+            continue
+        clearance = _clearance(nearby.get(candidate, ()), on_route)
+        if clearance is None:
+            continue
+        if clearance >= CLEARANCE_M:
+            return candidate, snap
+        if first is None:
+            first = (candidate, snap)
+
+    return first
 
 
 async def _furthest_reach(works, anchor: int, last: int):

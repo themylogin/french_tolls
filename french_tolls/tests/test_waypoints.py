@@ -11,7 +11,8 @@ reads as "the fast graph disagrees over the whole route, and nowhere else".
 """
 import asyncio
 
-from ..waypoints import plan_waypoints
+from ..osrm import Snap
+from ..waypoints import FALLBACK_CANDIDATES, NEARBY_SEGMENTS, _clearance, plan_waypoints
 from .graph import FakeRouters, Graph, leg_rejoining, leg_with_extra_node
 
 # Node ids well away from the position indices, so a node id and a position are
@@ -261,6 +262,143 @@ def test_off_route_positions_do_not_stop_the_search_reaching_the_end():
     assert plan.locations == []
     assert plan.needed == 0
     assert plan.complete is True
+
+
+def test_a_position_beside_the_opposite_carriageway_is_not_emitted():
+    """The coordinate snaps onto the route, and the other carriageway is 13.8 m away."""
+    base = Graph(node_ids=NODES)
+    graph = Graph(
+        node_ids=NODES,
+        fast_legs={(0, 19): detour_from(base, 0, 19)},
+        beside={18: 13.8},
+    )
+
+    plan, routers = search(graph)
+
+    assert plan.indices == [17]
+    assert (0, 17) in routers.legs_asked
+
+
+def test_a_road_beyond_the_clearance_does_not_reject_a_position():
+    base = Graph(node_ids=NODES)
+    graph = Graph(
+        node_ids=NODES,
+        fast_legs={(0, 19): detour_from(base, 0, 19)},
+        beside={18: 45.0},
+    )
+
+    plan, _routers = search(graph)
+
+    assert plan.indices == [18]
+
+
+def test_a_position_on_a_junction_with_another_road_is_not_emitted():
+    """The other road shares the node, so it is as near as the route itself."""
+    base = Graph(node_ids=NODES)
+    graph = Graph(
+        node_ids=NODES,
+        fast_legs={(0, 19): detour_from(base, 0, 19)},
+        beside={18: 0.0},
+    )
+
+    plan, _routers = search(graph)
+
+    assert plan.indices == [17]
+
+
+LONG = [1000 + i for i in range(40)]
+
+
+def test_on_a_long_dual_carriageway_the_furthest_position_is_kept():
+    """Nearly every motorway node has the other carriageway within the clearance."""
+    base = Graph(node_ids=LONG)
+    beside = {p: 14.0 for p in range(1, 39)}
+    beside[30] = 20.0
+    graph = Graph(node_ids=LONG, fast_legs={(0, 39): detour_from(base, 0, 39)}, beside=beside)
+
+    plan, routers = search(graph)
+
+    assert plan.indices == [38]
+    assert plan.complete is True
+    walked = range(38 - FALLBACK_CANDIDATES + 1, 39)
+    assert not [p for p in routers.snaps_asked if p not in walked and p not in (1, 2, 4, 8, 16, 32, 35, 37)], (
+        f"the walk went past {FALLBACK_CANDIDATES} positions: {routers.snaps_asked}"
+    )
+
+
+def test_the_walk_goes_on_to_the_first_position_that_snaps_onto_the_route():
+    """The bound keeps the furthest position that snaps onto the route, and here there is none."""
+    base = Graph(node_ids=NODES)
+    graph = Graph(
+        node_ids=NODES,
+        fast_legs={(0, 19): detour_from(base, 0, 19)},
+        off_route=set(range(2, 19)),
+    )
+
+    plan, _routers = search(graph)
+
+    assert plan.indices == [1]
+
+
+def test_the_budget_running_out_in_the_walk_emits_nothing_unverified():
+    base = Graph(node_ids=LONG)
+    graph = Graph(
+        node_ids=LONG,
+        fast_legs={(0, 39): detour_from(base, 0, 39)},
+        beside={p: 14.0 for p in range(1, 39)},
+    )
+    _full, full_routers = search(graph)
+    # The last three requests are the walk's last two snaps and the leg from
+    # the waypoint to the destination.
+    budget = full_routers.requests - 3
+
+    plan, routers = search(graph, budget=budget)
+
+    assert routers.requests == budget
+    assert 23 in full_routers.snaps_asked and 23 not in routers.snaps_asked
+    assert plan.locations == []
+    assert plan.complete is False
+    assert plan.truncated_by == "budget"
+
+
+def test_a_clear_position_whose_leg_fails_leaves_the_verified_one():
+    """The walk finds 15 clear, but the leg to it fails; 18 still snaps onto the route."""
+    base = Graph(node_ids=NODES)
+    graph = Graph(
+        node_ids=NODES,
+        fast_legs={(0, 19): detour_from(base, 0, 19), (0, 15): detour_from(base, 0, 15)},
+        beside={16: 14.0, 17: 14.0, 18: 14.0},
+    )
+
+    plan, _routers = search(graph)
+
+    assert plan.indices == [18]
+    assert plan.complete is True
+
+
+def _segment(distance_m, *nodes):
+    return Snap(location=(0.0, 0.0), hint="", nodes=nodes, distance_m=distance_m)
+
+
+def test_an_unresolved_end_is_judged_by_the_other_end():
+    """The router gives 0 for one end of some one-way segments.
+
+    The route's own segment `[0, 1001]` is on the route; the opposite
+    carriageway's `[0, 2001]` is not.
+    """
+    on_route = {1000, 1001, 1002}
+
+    assert _clearance((_segment(0.0, 0, 1001), _segment(14.3, 0, 2001)), on_route) == 14.3
+    assert _clearance((_segment(0.0, 0, 0),), on_route) is None
+
+
+def test_a_full_answer_on_the_route_is_as_clear_as_its_furthest_segment():
+    """Beyond the last segment returned, `/nearest` has said nothing."""
+    on_route = {1000, 1001}
+    full = tuple(_segment(float(d), 1000, 1001) for d in range(NEARBY_SEGMENTS))
+
+    assert _clearance(full, on_route) == NEARBY_SEGMENTS - 1
+    assert _clearance(full[:3], on_route) == float("inf")
 
 
 # --------------------------------------------------------------------------
