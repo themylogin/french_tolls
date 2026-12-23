@@ -265,9 +265,10 @@ def test_a_detour_failure_gets_502(monkeypatch):
     assert answer == {"error": "router_unavailable"}
 
 
-def a_plan(optimal, indices):
+def a_plan(optimal, indices, fill=()):
     async def fake_plan_waypoints(routers, route_, origin, destination, *, max_waypoints):
-        return WaypointPlan(indices=list(indices), locations=[optimal.coordinates[i] for i in indices])
+        return WaypointPlan(indices=list(indices), locations=[optimal.coordinates[i] for i in indices],
+                            fill_indices=list(fill), fill_locations=[optimal.coordinates[i] for i in fill])
 
     return fake_plan_waypoints
 
@@ -304,6 +305,18 @@ def test_the_link_drops_the_route_waypoint_nearest_to_another(monkeypatch):
     url = asyncio.run(route.link_through(None, planned, optimal, kept_at(optimal, 12, 20)))
 
     assert link_waypoints(url) == [latlon(optimal, i) for i in (2, 5, 8, 12, 14, 17, 20, 22, 26)]
+
+
+def test_the_points_that_split_long_legs_take_only_the_slots_left(monkeypatch):
+    optimal = straight_route(range(1, 31))
+    # The needed waypoints are close together and the split points spread out,
+    # so a rule that drops the waypoint nearest another would drop needed ones.
+    monkeypatch.setattr(route, "plan_waypoints", a_plan(optimal, [10, 11, 12, 13, 14, 15], fill=[3, 20, 27]))
+    planned = SimpleNamespace(start="start", end="end", optimal=optimal)
+
+    url = asyncio.run(route.link_through(None, planned, optimal, kept_at(optimal, 5, 25)))
+
+    assert link_waypoints(url) == [latlon(optimal, i) for i in (5, 10, 11, 12, 13, 14, 15, 20, 25)]
 
 
 def test_a_route_waypoint_that_the_plan_leaves_is_not_in_the_link(monkeypatch):

@@ -15,7 +15,7 @@ A graph is three things:
   positions. Every leg not named answers with the optimal slice, so a test
   writes down only what is supposed to be different;
 - the positions whose bare coordinate snaps onto something the optimal route
-  does not drive.
+  does not drive, or lies near something it does not drive.
 """
 from dataclasses import dataclass, field
 
@@ -46,11 +46,19 @@ class Graph:
     # A position listed here must never be emitted as a waypoint.
     off_route: set[int] = field(default_factory=set)
 
+    # Position -> how far from its coordinate a road the optimal route does not
+    # drive passes. The coordinate still snaps onto the route; the road is the
+    # next segment `/nearest` lists. 0 is a junction.
+    beside: dict[int, float] = field(default_factory=dict)
+
     # Positions the router cannot snap at all.
     unsnappable: set[int] = field(default_factory=set)
 
     # (from position, to position) pairs for which the fast graph has no route.
     no_route: set[tuple[int, int]] = field(default_factory=set)
+
+    # The length of every segment of the optimal route, in metres.
+    segment_m: float = 1.0
 
     @property
     def last(self):
@@ -73,7 +81,8 @@ class Graph:
 
     def optimal_route(self):
         """The optimal route as the search reads one."""
-        return _route(self.node_ids, [_coordinate(i) for i in range(len(self.node_ids))])
+        return _route(self.node_ids, [_coordinate(i) for i in range(len(self.node_ids))],
+                      segment_m=self.segment_m)
 
     def leg(self, a, b):
         """The node ids the fast graph returns between two positions."""
@@ -84,18 +93,17 @@ class Graph:
         return list(declared) if declared is not None else self.node_ids[a:b + 1]
 
 
-def _route(node_ids, coordinates):
+def _route(node_ids, coordinates, *, segment_m=1.0):
     n = len(node_ids)
     return Route(
         node_ids=tuple(node_ids),
         coordinates=tuple(tuple(c) for c in coordinates),
-        # One metre and one second per segment. Nothing in the waypoint search
-        # reads them; they are here so the shape is the shape the real client
-        # returns, and a search that started reading them would not silently
-        # get zeros.
-        segment_distance=tuple(1.0 for _ in range(n - 1)),
+        # One second per segment, and one metre unless the graph says
+        # otherwise. The search reads distance only to split long legs; the
+        # rest is here so the shape is the shape the real client returns.
+        segment_distance=tuple(segment_m for _ in range(n - 1)),
         segment_duration=tuple(1.0 for _ in range(n - 1)),
-        distance=float(n - 1),
+        distance=segment_m * (n - 1),
         duration=float(n - 1),
         weight=float(n - 1),
     )
@@ -157,6 +165,9 @@ class FakeRouters:
         self.requests += 1
 
     async def snap(self, location, *, reach_m=None):
+        return (await self.nearby(location, 1))[0]
+
+    async def nearby(self, location, number):
         self._charge()
         position = self.graph.position_of(location)
         self.snaps_asked.append(position)
@@ -173,12 +184,20 @@ class FakeRouters:
             neighbour = position + 1 if position < self.graph.last else position - 1
             nodes = (self.graph.node_ids[position], self.graph.node_ids[neighbour])
 
-        return Snap(
+        around = [Snap(
             location=self.graph.coordinate(position),
             hint=f"hint-{position}",
             nodes=nodes,
             distance_m=0.0,
-        )
+        )]
+        if position in self.graph.beside:
+            around.append(Snap(
+                location=self.graph.coordinate(position),
+                hint=f"beside-{position}",
+                nodes=(-1000 - position, -1001 - position),
+                distance_m=self.graph.beside[position],
+            ))
+        return tuple(around[:number])
 
     async def fast(self, start, end):
         self._charge()

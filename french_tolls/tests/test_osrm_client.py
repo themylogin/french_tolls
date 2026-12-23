@@ -170,3 +170,22 @@ def test_a_route_through_a_via_keeps_the_distance_of_each_leg():
     assert route.leg_distance == (1200.0, 800.0)
     assert route.leg_start == (0, 2)
     assert route.node_ids == (1, 2, 3, 4)
+
+
+def test_nearby_asks_the_untouched_graph_for_that_many_segments(monkeypatch):
+    configure(monkeypatch, osrm_toll_url="https://example.org/api/osrm/toll")
+    asked = []
+
+    class Nearby(Routers):
+        async def _get(self, base, path, params):
+            asked.append((base, path, params))
+            return {"code": "Ok", "waypoints": [
+                {"location": [1.570305, 48.459906], "hint": "a", "nodes": [171025005, 171025005], "distance": 0},
+                {"location": [1.570307, 48.459777], "hint": "b", "nodes": [0, 170991905], "distance": 14.3},
+            ]}
+
+    around = asyncio.run(Nearby().nearby((1.570305, 48.459906), 10))
+
+    assert asked == [("https://example.org/api/osrm/toll", "/nearest/v1/driving/1.570305,48.459906", {"number": 10})]
+    assert [s.nodes for s in around] == [(171025005, 171025005), (0, 170991905)]
+    assert [s.distance_m for s in around] == [0, 14.3]
